@@ -17,7 +17,7 @@ from typing import Any, TypeVar
 import numpy as np
 
 from network_nlo_eval.core.constants import PI
-from network_nlo_eval.core.types import NDArrayFloat  # noqa: TC001
+from network_nlo_eval.core.types import NDArrayFloat, NDArrayInt  # noqa: TC001
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -64,13 +64,14 @@ class SemrauMatrices:
     Attributes
     ----------
     spm_u, spm_v : numpy.ndarray
-        Coefficients of the linear SPM bracket, each with shape ``(N,)``.
+        Coefficients of the linear SPM bracket, each with shape ``(T,)``.
     spm_coef : numpy.ndarray
-        Per-channel SPM prefactors, shape ``(N,)``.
+        Per-target SPM prefactors, shape ``(T,)``.
     mat_u, mat_v : numpy.ndarray
-        XPM coefficient matrices, shape ``(N, N)`` with zero diagonal.
+        XPM coefficient matrices, shape ``(T, N)`` with self terms set to zero.
     mat_w : numpy.ndarray
         EGN asymptotic correction matrix, excluding the runtime inverse length.
+        ``T`` is the number of target channels and ``N`` is the grid size.
     """
 
     __slots__ = ("mat_u", "mat_v", "mat_w", "spm_coef", "spm_u", "spm_v")
@@ -111,6 +112,7 @@ def build_semrau_matrices(
     beta3_s3_m: float,
     n2_m2_w: float,
     with_egn: bool,
+    target_indices: NDArrayInt | None = None,
 ) -> SemrauMatrices:
     """Construct constant SPM, XPM, and optional EGN coefficient matrices.
 
@@ -132,6 +134,9 @@ def build_semrau_matrices(
         Nonlinear refractive index in square meters per watt.
     with_egn : bool
         Whether to build the modulation-format correction matrix.
+    target_indices : numpy.ndarray or None
+        Restrict coefficient rows to the requested channels. Source columns
+        still correspond to the complete input grid.
 
     Returns
     -------
@@ -143,28 +148,34 @@ def build_semrau_matrices(
     The reference frequency is the band center; the channel at zero relative
     frequency has no net Raman gain under this approximation.
     """
-    n = int(f_rel_hz.size)
-    fi = f_rel_hz[:, None]  # Channel-of-interest index i.
+    targets = np.arange(f_rel_hz.size) if target_indices is None else target_indices
+    target_f = f_rel_hz[targets]
+    target_alpha = alpha_npm[targets]
+    target_area = a_eff_m2[targets]
+    target_width = b_hz[targets]
+    target_lambda = lambdas_m[targets]
+    rows = np.arange(targets.size)
+    fi = target_f[:, None]  # Channel-of-interest index i.
     fk = f_rel_hz[None, :]  # Interfering-channel index k.
-    bi = b_hz[:, None]
+    bi = target_width[:, None]
     bk = b_hz[None, :]
     ak = alpha_npm[None, :]
 
     # γ_ik = (2π/λ_i)·(2n2/(A_eff,i + A_eff,k)) (1/(W·m))
-    gamma = (2.0 * PI / lambdas_m[:, None]) * (
-        2.0 * n2_m2_w / (a_eff_m2[:, None] + a_eff_m2[None, :])
+    gamma = (2.0 * PI / target_lambda[:, None]) * (
+        2.0 * n2_m2_w / (target_area[:, None] + a_eff_m2[None, :])
     )
 
     # --- SPM: Eq. (10) -----------------------------------------------------
     # φ_i = 1.5π²(β_2 + 2πβ_3 f_i)
-    phi_spm = _clamp_phi(1.5 * PI**2 * (beta2_s2_m + 2.0 * PI * f_rel_hz * beta3_s3_m))
-    asinh_1 = np.arcsinh(phi_spm * b_hz**2 / (PI * alpha_npm))
-    asinh_2 = np.arcsinh(phi_spm * b_hz**2 / (2.0 * PI * alpha_npm))
+    phi_spm = _clamp_phi(1.5 * PI**2 * (beta2_s2_m + 2.0 * PI * target_f * beta3_s3_m))
+    asinh_1 = np.arcsinh(phi_spm * target_width**2 / (PI * target_alpha))
+    asinh_2 = np.arcsinh(phi_spm * target_width**2 / (2.0 * PI * target_alpha))
     # bracket = (T-α²)/α·asinh1 + (4α²-T)/(2α)·asinh2 = T·u + v（ᾱ=α, A=2α）
-    spm_u = asinh_1 / alpha_npm - asinh_2 / (2.0 * alpha_npm)
-    spm_v = -alpha_npm * asinh_1 + 2.0 * alpha_npm * asinh_2
-    gamma_ii = (2.0 * PI / lambdas_m) * (2.0 * n2_m2_w / (2.0 * a_eff_m2))
-    spm_coef = (4.0 / 9.0) * gamma_ii**2 * PI / (phi_spm * 3.0 * alpha_npm**2)
+    spm_u = asinh_1 / target_alpha - asinh_2 / (2.0 * target_alpha)
+    spm_v = -target_alpha * asinh_1 + 2.0 * target_alpha * asinh_2
+    gamma_ii = (2.0 * PI / target_lambda) * (2.0 * n2_m2_w / (2.0 * target_area))
+    spm_coef = (4.0 / 9.0) * gamma_ii**2 * PI / (phi_spm * 3.0 * target_alpha**2)
 
     # --- XPM: Eq. (11) -----------------------------------------------------
     # φ_{i,k} = 2π²(f_k - f_i)[β_2 + πβ_3(f_i+f_k)]
@@ -180,8 +191,8 @@ def build_semrau_matrices(
     mat_u = gamma**2 * xpm_u / denom
     mat_v = gamma**2 * xpm_v / denom
     # XPM excludes self-interaction terms.
-    np.fill_diagonal(mat_u, 0.0)
-    np.fill_diagonal(mat_v, 0.0)
+    mat_u[rows, targets] = 0.0
+    mat_v[rows, targets] = 0.0
 
     # --- Asymptotic correction from 2019b Eq. (15) ------------------------
     if with_egn:
@@ -200,9 +211,9 @@ def build_semrau_matrices(
             * bracket_q
             / (4.0 * PI**2 * beta_sum * bk**3 * ak**2 * (2.0 * ak) ** 2)
         )
-        np.fill_diagonal(mat_w, 0.0)
+        mat_w[rows, targets] = 0.0
     else:
-        mat_w = np.zeros((n, n), dtype=np.float64)
+        mat_w = np.zeros_like(mat_u)
 
     return SemrauMatrices(
         spm_u=spm_u,
