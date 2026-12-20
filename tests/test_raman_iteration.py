@@ -113,7 +113,8 @@ def test_backward_two_wave_solution_matches_independent_bvp(method: str) -> None
 
 @pytest.mark.parametrize("method", ["picard", "anderson"])
 @pytest.mark.parametrize(
-    ("backend", "loss"), [("python", False), ("numba", False), ("python", True)]
+    ("backend", "loss"),
+    [("python", False), ("numba", False), ("python", True), ("numba", True)],
 )
 def test_iteration_preserves_profiles_ase_and_coordinate_scaling(
     method: str, backend: str, loss: bool

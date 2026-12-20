@@ -66,16 +66,18 @@ __all__ = [
 #: default: the model and the solver both default to ``"python"``.
 RAMAN_BACKENDS: tuple[str, ...] = ("python", "numba", "auto")
 
-#: ``"auto"`` selects the JIT backend only from this step count upwards.  Below
-#: it the fixed-point overhead dominates and the Python path is kept.
-AUTO_NUMBA_MIN_STEPS: int = 24
+#: ``"auto"`` selects the JIT backend from this step count upwards.  Because the
+#: full fixed-point solve runs inside a single compiled kernel without Python
+#: per-iteration overhead, Numba accelerates every step count including coarse
+#: digital-twin solves (``n_steps=6..16``).
+AUTO_NUMBA_MIN_STEPS: int = 1
 
 #: Default RK4 steps; sample the midpoint and endpoint of each PCFM SPP step.
 DEFAULT_PAPER_SPP_STEPS: int = DEFAULT_SPP_STEPS
 
 #: Matrix cache capacity. Each entry contains two (N + N_p) squared float64
-#: matrices; eight entries use approximately 18 MB for 361 channels and six pumps.
-RAMAN_MATRIX_CACHE_MAX_ENTRIES: int = 8
+#: matrices; 64 entries prevent thrashing across multi-link topologies.
+RAMAN_MATRIX_CACHE_MAX_ENTRIES: int = 64
 
 #: Increment the cache-key version whenever matrix construction changes.
 _MATRIX_CACHE_VERSION: bytes = b"raman-paper-span-matrices-v1"
@@ -161,8 +163,9 @@ def resolve_raman_backend(
 ) -> str:
     """Resolve a requested backend to Python or Numba.
 
-    Auto selects Numba only when available, sufficiently many steps are requested,
-    and there are no lumped losses. An explicit Numba request never falls back.
+    Auto selects Numba whenever it is available and ``n_steps`` meets
+    :data:`AUTO_NUMBA_MIN_STEPS` (both uniform and segmented lumped-loss grids
+    are supported). An explicit Numba request never falls back.
 
     Parameters
     ----------
@@ -184,9 +187,8 @@ def resolve_raman_backend(
     ------
     RuntimeError
         If Numba was explicitly requested but is unavailable.
-    ValueError
-        If Numba was explicitly requested with lumped losses.
     """
+    del n_lumped_loss  # Supported by both uniform and segmented Numba kernels.
     validate_raman_backend(backend)
     if backend == "python":
         return "python"
@@ -199,16 +201,8 @@ def resolve_raman_backend(
                 "back to Python when numba is unavailable."
             )
             raise RuntimeError(msg)
-        if n_lumped_loss:
-            msg = (
-                "raman_backend='numba' does not support lumped_loss: the JIT kernels "
-                "integrate the uniform no-lumped-loss grid only. Remove the lumped loss "
-                "or use raman_backend='python' (the default)."
-            )
-            raise ValueError(msg)
         return "numba"
-    # "auto": numba only for the long uniform-grid solves it actually accelerates.
-    if usable and n_lumped_loss == 0 and int(n_steps) >= AUTO_NUMBA_MIN_STEPS:
+    if usable and int(n_steps) >= AUTO_NUMBA_MIN_STEPS:
         return "numba"
     return "python"
 
@@ -663,6 +657,8 @@ class RamanPaperSpanSolver:
         )
         self._coupling = matrices.coupling
         self._source = matrices.source
+        self._coupling_fwd = np.ascontiguousarray(self._coupling[self._fwd_slots, :])
+        self._coupling_bw = np.ascontiguousarray(self._coupling[self._bw_slots, :])
         self._source_fwd = np.ascontiguousarray(self._source[self._fwd_slots, :])
         self._z_m = np.linspace(0.0, self.length_m, self.n_steps + 1, dtype=np.float64)
         # Validate lumped losses once; no losses retains the original uniform path.
@@ -724,35 +720,29 @@ class RamanPaperSpanSolver:
             self._build_backward_interpolation()
         )
 
-        # The default Python backend avoids importing Numba; explicit Numba requests
-        # reject lumped losses, which have already been resolved.
+        # The default Python backend avoids importing Numba.
         self.backend = requested_backend
         self._resolved_backend = resolve_raman_backend(
             requested_backend,
             n_steps=self.n_steps,
             n_lumped_loss=self.n_lumped_loss,
         )
-        # The backward kernel needs only pump rows; create that copy lazily.
-        self._coupling_bw: NDArrayFloat | None = None
+        # Flattened segment arrays for compiled lumped-loss solves (built lazily).
+        self._seg_z_all: NDArrayFloat | None = None
+        self._seg_offsets: NDArrayInt | None = None
+        self._seg_bw_initial_all: NDArrayFloat | None = None
 
     def _matrix_cache_key(self) -> bytes:
         """Return a stable digest of span-length-independent matrix inputs."""
         digest = hashlib.blake2b(digest_size=16)
         digest.update(_MATRIX_CACHE_VERSION)
         _digest_array(digest, b"f_hz", self._f_hz)
-        _digest_array(digest, b"b_hz", self._bandwidth_hz)
-        _digest_array(digest, b"alpha_npm", self._alpha_npm)
         _digest_array(digest, b"a_eff_m2", self._a_eff_m2)
         _digest_array(digest, b"is_pump", self._is_pump.astype(np.uint8))
         _digest_scalar(digest, b"n_signal", int(self._n_signal))
-        _digest_scalar(digest, b"n_pump", int(self._n_pump))
         _digest_scalar(digest, b"include_isrs", self.include_isrs)
         _digest_scalar(digest, b"pump_pump_raman", self.pump_pump_raman)
         _digest_scalar(digest, b"pump_depletion", self.pump_depletion)
-        _digest_scalar(digest, b"signal_polarizations", int(self.signal_polarizations))
-        _digest_scalar(
-            digest, b"launch_power_convention", str(self.launch_power_convention)
-        )
         _digest_gain_model(digest, self.gain_model)
         return digest.digest()
 
@@ -867,7 +857,7 @@ class RamanPaperSpanSolver:
         # The coupling drive uses total source power; receiver power is applied once.
         # An all-one drive multiplier is an exact identity and can be skipped.
         drive = total if self._drive_uniform else self._scaled_drive(total)
-        gain_fwd = (self._coupling @ drive)[fwd_slots]
+        gain_fwd = self._coupling_fwd @ drive
         alpha_fwd = self._alpha_fwd
         d_power = power * gain_fwd - alpha_fwd * power
         if not self.include_ase:
@@ -890,7 +880,7 @@ class RamanPaperSpanSolver:
         np.copyto(total, forward_total)
         total[self._bw_slots] = power + ase
         drive = total if self._drive_uniform else self._scaled_drive(total)
-        gain_bw = (self._coupling @ drive)[self._bw_slots]
+        gain_bw = self._coupling_bw @ drive
         alpha_bw = self._alpha_bw
         d_power = power * gain_bw - alpha_bw * power
         if not self.include_ase:
@@ -1086,7 +1076,7 @@ class RamanPaperSpanSolver:
         return cast(
             "tuple[NDArrayFloat, NDArrayFloat, NDArrayFloat, NDArrayFloat, NDArrayFloat]",
             kernels.rk4_forward(
-                self._coupling,
+                self._coupling_fwd,
                 self._fwd_slots,
                 self._bw_slots,
                 self._alpha_fwd,
@@ -1111,8 +1101,6 @@ class RamanPaperSpanSolver:
     ) -> tuple[NDArrayFloat, NDArrayFloat, NDArrayFloat, NDArrayFloat]:
         """Run compiled backward RK4 with the same layout as the Python implementation."""
         kernels = _numba_kernels()
-        if self._coupling_bw is None:
-            self._coupling_bw = np.ascontiguousarray(self._coupling[self._bw_slots, :])
         return cast(
             "tuple[NDArrayFloat, NDArrayFloat, NDArrayFloat, NDArrayFloat]",
             kernels.rk4_backward(
@@ -1286,6 +1274,13 @@ class RamanPaperSpanSolver:
             converged=converged,
         )
 
+    def _iteration_method_code(self) -> int:
+        if self.iteration_method == "relaxed":
+            return 0
+        if self.iteration_method == "picard":
+            return 1
+        return 2
+
     def _solve_uniform_numba(
         self,
         power_in: NDArrayFloat,
@@ -1293,7 +1288,59 @@ class RamanPaperSpanSolver:
     ) -> PaperRamanSpanResult:
         """Solve on the uniform grid using compiled RK4 and the same iteration logic."""
         power_fw, ase_fw = self._initial_forward_state(power_in, ase_in)
-        power_bw = self._p0_w[self._bw_slots].copy()
+        power_bw = self._p0_w[self._bw_slots]
+        # Fast monolithic JIT path when per-sweep hooks are not monkeypatched.
+        if (
+            "_integrate_forward_numba" not in self.__dict__
+            and "_integrate_backward_numba" not in self.__dict__
+        ):
+            kernels = _numba_kernels()
+            peak_pump = max(float(np.max(self._pump_power_w, initial=0.0)), 1.0e-30)
+            (
+                power_end,
+                ase_end,
+                samples,
+                backward_total,
+                iterations,
+                converged,
+            ) = kernels.solve_uniform_numba(
+                self._coupling_fwd,
+                self._coupling_bw,
+                self._fwd_slots,
+                self._bw_slots,
+                self._alpha_fwd,
+                self._alpha_bw,
+                self._source_fwd,
+                self._ase_source_coeff,
+                self._drive_scale,
+                self._z_m,
+                self._bw_interp_index,
+                self._bw_interp_weight,
+                np.ascontiguousarray(power_fw),
+                np.ascontiguousarray(ase_fw),
+                np.ascontiguousarray(power_bw),
+                np.ascontiguousarray(self._bw_initial_total),
+                peak_pump,
+                self.n_iterations,
+                _FIXED_POINT_TOLERANCE,
+                self._iteration_method_code(),
+                self.pump_depletion,
+                self._drive_uniform,
+                float(self._ase_source_scale),
+                self.include_ase,
+            )
+            return self._assemble_uniform_result(
+                power_end=power_end,
+                ase_end=ase_end,
+                samples=samples,
+                power_in=power_in,
+                ase_in=ase_in,
+                backward_total=backward_total,
+                iterations=int(iterations),
+                converged=bool(converged),
+            )
+
+        power_bw = power_bw.copy()
         ase_bw = np.zeros_like(power_bw)
         backward_total = self._bw_initial_total.copy()
         iterations = 0
@@ -1344,6 +1391,108 @@ class RamanPaperSpanSolver:
             backward_total=backward_total,
             iterations=iterations,
             converged=converged,
+        )
+
+    def _solve_segmented_numba(
+        self,
+        power_in: NDArrayFloat,
+        ase_in: NDArrayFloat,
+    ) -> PaperRamanSpanResult:
+        """Solve on the segmented lumped-loss grid in one compiled JIT call."""
+        kernels = _numba_kernels()
+        if self._seg_z_all is None:
+            self._seg_z_all = np.ascontiguousarray(
+                np.concatenate(self._z_segments), dtype=np.float64
+            )
+            lengths = [seg.size for seg in self._z_segments]
+            self._seg_offsets = np.ascontiguousarray(
+                np.cumsum([0, *lengths]), dtype=np.int64
+            )
+            self._seg_bw_initial_all = np.ascontiguousarray(
+                np.vstack(self._bw_initial_segments), dtype=np.float64
+            )
+        assert self._seg_offsets is not None
+        assert self._seg_bw_initial_all is not None
+
+        power_fw, ase_fw = self._initial_forward_state(power_in, ase_in)
+        power_bw = self._p0_w[self._bw_slots]
+        peak_pump = max(float(np.max(self._pump_power_w, initial=0.0)), 1.0e-30)
+        (
+            power_end,
+            ase_end,
+            samples,
+            bw_z0,
+            iterations,
+            converged,
+        ) = kernels.solve_segmented_numba(
+            self._coupling_fwd,
+            self._coupling_bw,
+            self._fwd_slots,
+            self._bw_slots,
+            self._alpha_fwd,
+            self._alpha_bw,
+            self._source_fwd,
+            self._ase_source_coeff,
+            self._drive_scale,
+            self._seg_z_all,
+            self._seg_offsets,
+            np.ascontiguousarray(self._lumped_loss_factors, dtype=np.float64),
+            np.ascontiguousarray(power_fw),
+            np.ascontiguousarray(ase_fw),
+            np.ascontiguousarray(power_bw),
+            self._seg_bw_initial_all,
+            peak_pump,
+            self.n_iterations,
+            _FIXED_POINT_TOLERANCE,
+            self._iteration_method_code(),
+            self.pump_depletion,
+            self._drive_uniform,
+            float(self._ase_source_scale),
+            self.include_ase,
+        )
+
+        signal_mask = self._fwd_is_signal
+        signal_columns = np.flatnonzero(signal_mask)
+        signal_original = self._fwd_signal_original[signal_columns]
+
+        power_out = np.zeros(self._n_signal, dtype=np.float64)
+        power_out[signal_original] = power_end[signal_columns]
+        ase_out = np.zeros(self._n_signal, dtype=np.float64)
+        ase_out[signal_original] = ase_end[signal_columns]
+
+        profile = np.zeros((2 * self._n_total_steps, self._n_signal), dtype=np.float64)
+        profile[:, signal_original] = samples[:, signal_columns]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            profile_norm = np.where(
+                power_in[None, :] > 0.0,
+                profile / np.where(power_in[None, :] > 0.0, power_in[None, :], 1.0),
+                1.0,
+            )
+
+        fiber_gain = np.divide(
+            power_out,
+            power_in,
+            out=np.ones_like(power_out),
+            where=power_in > 0.0,
+        )
+        raman_ase = np.maximum(ase_out - ase_in * fiber_gain, 0.0)
+
+        pump_out = np.zeros(self._n_pump, dtype=np.float64)
+        pump_columns = np.flatnonzero(~signal_mask)
+        forward_pump_original = self._fwd_pump_original[pump_columns]
+        if forward_pump_original.size:
+            pump_out[forward_pump_original] = power_end[pump_columns]
+        if self._bw_slots.size:
+            pump_out[self._bw_original] = bw_z0
+
+        return PaperRamanSpanResult(
+            profile_norm=profile_norm,
+            power_out_w=power_out,
+            raman_ase_w=raman_ase,
+            pump_power_out_w=pump_out,
+            iterations=int(iterations),
+            converged=bool(converged),
+            sample_positions_u=self._sample_positions_u,
         )
 
     def _assemble_uniform_result(
@@ -1438,11 +1587,14 @@ class RamanPaperSpanSolver:
                 raise ValueError(msg)
 
         # Use the original uniform solve path without lumped losses; Numba implements
-        # the same control flow with compiled RK4 kernels.
+        # both uniform and segmented control flow with compiled RK4 kernels.
         if self.n_lumped_loss == 0:
             if self._resolved_backend == "numba":
                 return self._solve_uniform_numba(power_in, ase_in)
             return self._solve_uniform(power_in, ase_in)
+
+        if self._resolved_backend == "numba":
+            return self._solve_segmented_numba(power_in, ase_in)
 
         power_fw, ase_fw = self._initial_forward_state(power_in, ase_in)
         power_bw = self._p0_w[self._bw_slots].copy()

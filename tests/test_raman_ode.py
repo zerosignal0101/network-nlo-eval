@@ -74,14 +74,40 @@ def test_backward_pump_loss_segments_and_matrix_cache() -> None:
     )
 
 
-def test_numba_backend_matches_python_and_rejects_loss() -> None:
-    python = make_solver(backend="python").solve(np.array([0.003]))
-    numba = make_solver(backend="numba").solve(np.array([0.003]))
-    np.testing.assert_allclose(numba.power_out_w, python.power_out_w, rtol=1e-12)
-    np.testing.assert_allclose(numba.raman_ase_w, python.raman_ase_w, rtol=1e-12)
+def test_numba_backend_matches_python_including_lumped_loss() -> None:
+    for direction in ("forward", "backward"):
+        for loss in (None, [(10e3, 3.0)]):
+            for method in ("relaxed", "picard", "anderson"):
+                python = make_solver(
+                    direction=direction,
+                    backend="python",
+                    lumped_loss=loss,
+                    iteration_method=method,
+                ).solve(np.array([0.003]))
+                numba = make_solver(
+                    direction=direction,
+                    backend="numba",
+                    lumped_loss=loss,
+                    iteration_method=method,
+                ).solve(np.array([0.003]))
+                assert numba.converged == python.converged
+                np.testing.assert_allclose(
+                    numba.power_out_w, python.power_out_w, rtol=1e-12
+                )
+                np.testing.assert_allclose(
+                    numba.raman_ase_w, python.raman_ase_w, rtol=1e-12
+                )
+                np.testing.assert_allclose(
+                    numba.pump_power_out_w, python.pump_power_out_w, rtol=1e-12
+                )
+                np.testing.assert_allclose(
+                    numba.profile_norm, python.profile_norm, rtol=1e-12
+                )
     assert (
-        resolve_raman_backend("auto", n_steps=100, n_lumped_loss=1, available=True)
+        resolve_raman_backend("auto", n_steps=6, n_lumped_loss=1, available=True)
+        == "numba"
+    )
+    assert (
+        resolve_raman_backend("auto", n_steps=6, n_lumped_loss=0, available=False)
         == "python"
     )
-    with pytest.raises(ValueError, match="lumped"):
-        make_solver(backend="numba", lumped_loss=[(10e3, 3)])

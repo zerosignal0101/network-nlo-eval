@@ -185,6 +185,10 @@ class _LorentzianAntiderivative:
             n_points += 1
         self.t = np.linspace(0.0, limit, n_points)
         h = float(self.t[1] - self.t[0])
+        self._h = h
+        self._inv_h = 1.0 / h
+        self._t_max = float(self.t[-1])
+        self._n_last = n_points - 1
         # Calculate all tables together while retaining the per-row arithmetic order.
         index = np.arange(1, int(m_max) + 1, dtype=np.float64)[:, None]
         phase = index * self.beta * self.t[None, :]
@@ -246,11 +250,15 @@ class _LorentzianAntiderivative:
         out = np.empty_like(t)
         sign = np.sign(t)
         magnitude = np.abs(t)
-        inside = magnitude <= self.t[-1]
+        inside = magnitude <= self._t_max
         if np.any(inside):
-            out[inside] = sign[inside] * np.interp(
-                magnitude[inside], self.t, self.tables[m]
-            )
+            pos = magnitude[inside] * self._inv_h
+            idx = pos.astype(np.intp)
+            np.minimum(idx, self._n_last - 1, out=idx)
+            frac = pos - idx
+            table = self.tables[m]
+            t0 = table[idx]
+            out[inside] = sign[inside] * (t0 + frac * (table[idx + 1] - t0))
         outside = ~inside
         if np.any(outside):
             beta = m * self.beta
@@ -355,6 +363,51 @@ def _visibility_quadrature_nodes(
     )
 
 
+@functools.lru_cache(maxsize=512)
+def _gn_weighted_spm_visibility_cached(
+    beta2_abs_s2_m: float,
+    alpha_npm_m: float,
+    bandwidth_hz: float,
+    span_length_m: float,
+    n_distances: int,
+    n_frequency: int,
+    n_quadrature: int,
+) -> NDArrayFloat:
+    half_band = 0.5 * bandwidth_hz
+    rate = 4.0 * np.pi**2 * beta2_abs_s2_m
+    exp_alpha_l = float(np.exp(-alpha_npm_m * span_length_m))
+    t_lo, t_hi, measure = _visibility_quadrature_nodes(
+        half_band,
+        rate,
+        alpha_npm_m,
+        n_frequency,
+        n_quadrature,
+    )
+    m_max = n_distances + 1
+    tables = _LorentzianAntiderivative(
+        alpha_npm_m,
+        span_length_m,
+        m_max,
+        float(np.max(np.abs(t_hi))),
+    )
+    c_hi = [tables.C(m, t_hi) for m in range(m_max + 1)]
+    c_lo = [tables.C(m, t_lo) for m in range(m_max + 1)]
+    c_diff = [hi - lo for hi, lo in zip(c_hi, c_lo, strict=True)]
+    one_plus_e2 = 1.0 + exp_alpha_l**2
+    total = float(
+        np.sum(measure * (one_plus_e2 * c_diff[0] - 2.0 * exp_alpha_l * c_diff[1]))
+    )
+    visibility = np.zeros(n_distances, dtype=np.float64)
+    for index in range(n_distances):
+        k = index + 1
+        cosine_diff = one_plus_e2 * c_diff[k] - exp_alpha_l * (
+            c_diff[k - 1] + c_diff[k + 1]
+        )
+        visibility[index] = float(np.sum(measure * cosine_diff)) / total
+    visibility.setflags(write=False)
+    return visibility
+
+
 def _gn_weighted_spm_visibility(
     beta2_abs_s2_m: float,
     alpha_npm_m: float,
@@ -393,42 +446,17 @@ def _gn_weighted_spm_visibility(
         Visibility at each separation, in ``[-1, 1]``.
     """
     distances = np.asarray(distances_m, dtype=np.float64)
-    half_band = 0.5 * bandwidth_hz
-    # Mismatch rate per frequency product: rho = rate * u * v.
-    rate = 4.0 * np.pi**2 * beta2_abs_s2_m
-    exp_alpha_l = float(np.exp(-alpha_npm_m * span_length_m))
-    t_lo, t_hi, measure = _visibility_quadrature_nodes(
-        half_band,
-        rate,
-        alpha_npm_m,
-        n_frequency,
-        n_quadrature,
-    )
-    tables = _LorentzianAntiderivative(
-        alpha_npm_m,
-        span_length_m,
-        int(distances.size) + 1,
-        float(np.max(np.abs(t_hi))),
-    )
-    # Reuse C_m across distances, reducing interpolations from 6K to 2(K+2).
-    m_max = int(distances.size) + 1
-    c_hi = [tables.C(m, t_hi) for m in range(m_max + 1)]
-    c_lo = [tables.C(m, t_lo) for m in range(m_max + 1)]
-    # The denominator is the NLI power: the weight without the cosine.
-    weight_hi = (1.0 + exp_alpha_l**2) * c_hi[0] - 2.0 * exp_alpha_l * c_hi[1]
-    weight_lo = (1.0 + exp_alpha_l**2) * c_lo[0] - 2.0 * exp_alpha_l * c_lo[1]
-    total = float(np.sum(measure * (weight_hi - weight_lo)))
-    visibility = np.zeros_like(distances)
-    for index in range(distances.size):
-        k = index + 1
-        cosine_hi = (1.0 + exp_alpha_l**2) * c_hi[k] - exp_alpha_l * (
-            c_hi[abs(k - 1)] + c_hi[k + 1]
-        )
-        cosine_lo = (1.0 + exp_alpha_l**2) * c_lo[k] - exp_alpha_l * (
-            c_lo[abs(k - 1)] + c_lo[k + 1]
-        )
-        visibility[index] = float(np.sum(measure * (cosine_hi - cosine_lo))) / total
-    return visibility
+    if distances.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    return _gn_weighted_spm_visibility_cached(
+        float(beta2_abs_s2_m),
+        float(alpha_npm_m),
+        float(bandwidth_hz),
+        float(span_length_m),
+        int(distances.size),
+        int(n_frequency),
+        int(n_quadrature),
+    ).copy()
 
 
 def _self_beating_visibility(

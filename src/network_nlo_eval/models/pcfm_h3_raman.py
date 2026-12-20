@@ -968,13 +968,6 @@ class PCFH3RamanSpanKernel(PCFMSpanKernel):
         # Validate loss positions against the fiber and again against the actual span.
         fiber_length_m = float(fiber_config.length_km) * 1e3
         checked_lumped_loss, _, _ = _resolve_lumped_loss(lumped_loss, fiber_length_m)
-        if resolved_backend == "numba" and checked_lumped_loss:
-            msg = (
-                "raman_backend='numba' does not support lumped_loss: the JIT kernels "
-                "integrate the uniform no-lumped-loss grid only. Remove the lumped loss "
-                "or use raman_backend='python' (the default) / 'auto'."
-            )
-            raise ValueError(msg)
         super().__init__(
             f_abs_hz,
             b_hz,
@@ -2539,14 +2532,6 @@ class PCFH3RamanModel(PCFMModel):
             )
         # Validate loss values here; each kernel checks its own span length.
         self._lumped_loss, _, _ = _resolve_lumped_loss(lumped_loss, float("inf"))
-        # Explicit Numba cannot handle lumped losses; auto falls back to Python.
-        if resolved_backend == "numba" and self._lumped_loss:
-            msg = (
-                "raman_backend='numba' does not support lumped_loss: the JIT kernels "
-                "integrate the uniform no-lumped-loss grid only. Remove the lumped loss "
-                "or use raman_backend='python' (the default) / 'auto'."
-            )
-            raise ValueError(msg)
         if resolved_convention == "total" and int(signal_polarizations) != 1:
             warnings.warn(
                 "pcfm_h3_raman: launch_power_convention='total' with "

@@ -143,6 +143,7 @@ from __future__ import annotations
 import time
 import warnings
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -1622,6 +1623,17 @@ def _lorentzian_tail(beta: float, t: NDArrayFloat) -> NDArrayFloat:
     )
 
 
+@lru_cache(maxsize=64)
+def _leggauss_cached(n_points: int) -> tuple[NDArrayFloat, NDArrayFloat]:
+    """Return cached read-only Gauss-Legendre nodes and weights on ``[-1, 1]``."""
+    nodes, weights = np.polynomial.legendre.leggauss(int(n_points))  # type: ignore[no-untyped-call]
+    nodes = np.array(nodes, dtype=np.float64, copy=True)
+    weights = np.array(weights, dtype=np.float64, copy=True)
+    nodes.setflags(write=False)
+    weights.setflags(write=False)
+    return nodes, weights
+
+
 class _LorentzianAntiderivative:
     r"""Tabulate ``C_m(t) = int_0^t cos(m alpha L s)/(1+s**2) ds``.
 
@@ -1664,15 +1676,23 @@ class _LorentzianAntiderivative:
             n_points += 1
         self.t = np.linspace(0.0, limit, n_points)
         h = float(self.t[1] - self.t[0])
+        self._h = h
+        self._inv_h = 1.0 / h
+        self._t_max = float(self.t[-1])
+        self._n_last = n_points - 1
+        inv_den = 1.0 / (1.0 + self.t * self.t)
+        inv_den2 = inv_den * inv_den
+        two_t_inv_den2 = 2.0 * self.t * inv_den2
         self.tables: dict[int, NDArrayFloat] = {}
         for m in range(1, int(m_max) + 1):
-            argument = m * self.beta * self.t
-            values = np.cos(argument) / (1.0 + self.t * self.t)
-            derivative = (
-                -m * self.beta * np.sin(argument) / (1.0 + self.t * self.t)
-                - 2.0 * self.t * np.cos(argument) / (1.0 + self.t * self.t) ** 2
-            )
-            self.tables[m] = self._cumulative(values, derivative, h)
+            m_beta = m * self.beta
+            argument = m_beta * self.t
+            cos_arg = np.cos(argument)
+            values = cos_arg * inv_den
+            derivative = -m_beta * np.sin(argument) * inv_den - two_t_inv_den2 * cos_arg
+            table = self._cumulative(values, derivative, h)
+            table.setflags(write=False)
+            self.tables[m] = table
 
     @staticmethod
     def _cumulative(
@@ -1693,17 +1713,101 @@ class _LorentzianAntiderivative:
         out = np.empty_like(t)
         sign = np.sign(t)
         magnitude = np.abs(t)
-        inside = magnitude <= self.t[-1]
+        inside = magnitude <= self._t_max
         if np.any(inside):
-            out[inside] = sign[inside] * np.interp(
-                magnitude[inside], self.t, self.tables[m]
-            )
+            # O(1) uniform-grid linear interpolation (matches np.interp on self.t).
+            pos = magnitude[inside] * self._inv_h
+            idx = pos.astype(np.intp)
+            np.minimum(idx, self._n_last - 1, out=idx)
+            frac = pos - idx
+            table = self.tables[m]
+            t0 = table[idx]
+            out[inside] = sign[inside] * (t0 + frac * (table[idx + 1] - t0))
         outside = ~inside
         if np.any(outside):
             beta = m * self.beta
             tail = _lorentzian_tail(beta, magnitude[outside])
             out[outside] = sign[outside] * (0.5 * np.pi * np.exp(-beta) - tail)
         return out
+
+
+@lru_cache(maxsize=256)
+def _cached_lorentzian_table(
+    alpha_npm_m: float,
+    span_length_m: float,
+    m_max: int,
+    limit: float,
+    step: float,
+) -> _LorentzianAntiderivative:
+    """Return a cached read-only Lorentzian antiderivative table."""
+    return _LorentzianAntiderivative(
+        alpha_npm_m, span_length_m, m_max, limit, step=step
+    )
+
+
+def _lorentzian_table(
+    alpha_npm_m: float,
+    span_length_m: float,
+    m_max: int,
+    t_end: float,
+    step: float = VISIBILITY_TABLE_STEP,
+) -> _LorentzianAntiderivative:
+    """Return a cached table using the clamped upper limit."""
+    limit = min(max(float(t_end), VISIBILITY_TABLE_MINIMUM), VISIBILITY_TABLE_LIMIT)
+    return _cached_lorentzian_table(
+        float(alpha_npm_m), float(span_length_m), int(m_max), limit, float(step)
+    )
+
+
+@lru_cache(maxsize=32)
+def _spm_visibility_base_nodes(
+    n_frequency: int,
+    n_quadrature: int,
+) -> tuple[NDArrayFloat, NDArrayFloat, NDArrayFloat]:
+    """Build unit-half-band SPM quadrature geometry cached by grid size."""
+    if n_frequency > 1:
+        index = np.arange(n_frequency, dtype=np.float64)
+        frequencies = -np.cos(np.pi * index / (n_frequency - 1))
+        frequency_weights = np.empty(n_frequency, dtype=np.float64)
+        frequency_weights[0] = 0.5 * (frequencies[1] - frequencies[0])
+        frequency_weights[-1] = 0.5 * (frequencies[-1] - frequencies[-2])
+        frequency_weights[1:-1] = 0.5 * (frequencies[2:] - frequencies[:-2])
+    else:
+        frequencies = np.zeros(1, dtype=np.float64)
+        frequency_weights = np.ones(1, dtype=np.float64)
+    nodes, weights = _leggauss_cached(n_quadrature)
+    lo_parts: list[NDArrayFloat] = []
+    hi_parts: list[NDArrayFloat] = []
+    weight_parts: list[NDArrayFloat] = []
+    for frequency, frequency_weight in zip(frequencies, frequency_weights, strict=True):
+        low = -1.0 - float(frequency)
+        high = 1.0 - float(frequency)
+        for start, stop in ((low, 0.0), (0.0, high)):
+            if stop - start <= 0.0:
+                continue
+            u = 0.5 * (stop - start) * (nodes + 1.0) + start
+            weight = 0.5 * (stop - start) * weights
+            v_low = np.maximum(low, low - u)
+            v_high = np.minimum(high, high - u)
+            valid = v_high > v_low
+            if not np.any(valid):
+                continue
+            u = u[valid]
+            weight = weight[valid]
+            v_low = v_low[valid]
+            v_high = v_high[valid]
+            p_low = u * v_low
+            p_high = u * v_high
+            lo_parts.append(np.minimum(p_low, p_high))
+            hi_parts.append(np.maximum(p_low, p_high))
+            weight_parts.append(weight * frequency_weight / np.abs(u))
+    prod_lo = np.concatenate(lo_parts)
+    prod_hi = np.concatenate(hi_parts)
+    w_over_u = np.concatenate(weight_parts)
+    prod_lo.setflags(write=False)
+    prod_hi.setflags(write=False)
+    w_over_u.setflags(write=False)
+    return prod_lo, prod_hi, w_over_u
 
 
 def _spm_visibility_nodes(
@@ -1749,54 +1853,63 @@ def _spm_visibility_nodes(
         The tuple ``(t_lo, t_hi, measure)``: the limits of the reduced
         variable and the quadrature measure of every node.
     """
-    if n_frequency > 1:
-        index = np.arange(n_frequency, dtype=np.float64)
-        frequencies = -half_band_hz * np.cos(np.pi * index / (n_frequency - 1))
-        # Composite trapezoid weights of the (non-uniform) frequency grid.
-        frequency_weights = np.empty(n_frequency, dtype=np.float64)
-        frequency_weights[0] = 0.5 * (frequencies[1] - frequencies[0])
-        frequency_weights[-1] = 0.5 * (frequencies[-1] - frequencies[-2])
-        frequency_weights[1:-1] = 0.5 * (frequencies[2:] - frequencies[:-2])
-    else:
-        frequencies = np.zeros(1, dtype=np.float64)
-        frequency_weights = np.ones(1, dtype=np.float64)
-    nodes, weights = np.polynomial.legendre.leggauss(n_quadrature)  # type: ignore[no-untyped-call]
-    lo_parts: list[NDArrayFloat] = []
-    hi_parts: list[NDArrayFloat] = []
-    measure_parts: list[NDArrayFloat] = []
-    for frequency, frequency_weight in zip(frequencies, frequency_weights, strict=True):
-        low = -half_band_hz - float(frequency)
-        high = half_band_hz - float(frequency)
-        for start, stop in ((low, 0.0), (0.0, high)):
-            if stop - start <= 0.0:
-                continue
-            u = 0.5 * (stop - start) * (nodes + 1.0) + start
-            weight = 0.5 * (stop - start) * weights
-            # The second offset is limited by its own band and by the idler.
-            v_low = np.maximum(low, low - u)
-            v_high = np.minimum(high, high - u)
-            valid = v_high > v_low
-            if not np.any(valid):
-                continue
-            u = u[valid]
-            weight = weight[valid]
-            v_low = v_low[valid]
-            v_high = v_high[valid]
-            # The mismatch is rho = rate * u * v and t = |rho| / alpha, so
-            # dv = alpha dt/(rate |u|).  The factor alpha**2 that separates
-            # this from the measure used below is constant over the whole
-            # band and cancels in the visibility ratio.
-            measure = weight * frequency_weight / (rate * np.abs(u) * alpha_npm_m)
-            t_low = rate * u * v_low / alpha_npm_m
-            t_high = rate * u * v_high / alpha_npm_m
-            lo_parts.append(np.minimum(t_low, t_high))
-            hi_parts.append(np.maximum(t_low, t_high))
-            measure_parts.append(measure)
-    return (
-        np.concatenate(lo_parts),
-        np.concatenate(hi_parts),
-        np.concatenate(measure_parts),
+    prod_lo, prod_hi, w_over_u = _spm_visibility_base_nodes(
+        int(n_frequency), int(n_quadrature)
     )
+    t_scale = rate * (half_band_hz * half_band_hz) / alpha_npm_m
+    m_scale = (
+        half_band_hz / (rate * alpha_npm_m)
+        if n_frequency > 1
+        else 1.0 / (rate * alpha_npm_m)
+    )
+    return prod_lo * t_scale, prod_hi * t_scale, w_over_u * m_scale
+
+
+@lru_cache(maxsize=512)
+def _gn_weighted_spm_visibility_cached(
+    beta2_abs_s2_m: float,
+    alpha_npm_m: float,
+    bandwidth_hz: float,
+    span_length_m: float,
+    n_distances: int,
+    n_frequency: int,
+    n_quadrature: int,
+) -> NDArrayFloat:
+    """Cached core of :func:`_gn_weighted_spm_visibility`."""
+    half_band = 0.5 * bandwidth_hz
+    rate = 4.0 * np.pi**2 * beta2_abs_s2_m
+    exp_alpha_l = float(np.exp(-alpha_npm_m * span_length_m))
+    t_lo, t_hi, measure = _spm_visibility_nodes(
+        half_band,
+        rate,
+        alpha_npm_m,
+        n_frequency,
+        n_quadrature,
+    )
+    m_max = n_distances + 1
+    tables = _lorentzian_table(
+        alpha_npm_m,
+        span_length_m,
+        m_max,
+        float(np.max(np.abs(t_hi))),
+    )
+    # Evaluate each antiderivative index once and reuse across span separations.
+    c_hi = [tables.C(m, t_hi) for m in range(m_max + 1)]
+    c_lo = [tables.C(m, t_lo) for m in range(m_max + 1)]
+    c_diff = [hi - lo for hi, lo in zip(c_hi, c_lo, strict=True)]
+    one_plus_e2 = 1.0 + exp_alpha_l**2
+    total = float(
+        np.sum(measure * (one_plus_e2 * c_diff[0] - 2.0 * exp_alpha_l * c_diff[1]))
+    )
+    visibility = np.zeros(n_distances, dtype=np.float64)
+    for index in range(n_distances):
+        k = index + 1
+        cosine_diff = one_plus_e2 * c_diff[k] - exp_alpha_l * (
+            c_diff[k - 1] + c_diff[k + 1]
+        )
+        visibility[index] = float(np.sum(measure * cosine_diff)) / total
+    visibility.setflags(write=False)
+    return visibility
 
 
 def _gn_weighted_spm_visibility(
@@ -1855,42 +1968,17 @@ def _gn_weighted_spm_visibility(
         The ``(K,)`` visibility, in ``[-1, 1]``; ``1`` without dispersion.
     """
     distances = np.asarray(distances_m, dtype=np.float64)
-    half_band = 0.5 * bandwidth_hz
-    # Mismatch rate per unit frequency product: rho = rate * u * v.
-    rate = 4.0 * np.pi**2 * beta2_abs_s2_m
-    exp_alpha_l = float(np.exp(-alpha_npm_m * span_length_m))
-    t_lo, t_hi, measure = _spm_visibility_nodes(
-        half_band,
-        rate,
-        alpha_npm_m,
-        n_frequency,
-        n_quadrature,
-    )
-    tables = _LorentzianAntiderivative(
-        alpha_npm_m,
-        span_length_m,
-        int(distances.size) + 1,
-        float(np.max(np.abs(t_hi))),
-    )
-    # Denominator: the NLI power itself, i.e. the weight without the cosine.
-    weight_hi = (1.0 + exp_alpha_l**2) * tables.C(
-        0, t_hi
-    ) - 2.0 * exp_alpha_l * tables.C(1, t_hi)
-    weight_lo = (1.0 + exp_alpha_l**2) * tables.C(
-        0, t_lo
-    ) - 2.0 * exp_alpha_l * tables.C(1, t_lo)
-    total = float(np.sum(measure * (weight_hi - weight_lo)))
-    visibility = np.zeros_like(distances)
-    for index in range(distances.size):
-        k = index + 1
-        cosine_hi = (1.0 + exp_alpha_l**2) * tables.C(k, t_hi) - exp_alpha_l * (
-            tables.C(abs(k - 1), t_hi) + tables.C(k + 1, t_hi)
-        )
-        cosine_lo = (1.0 + exp_alpha_l**2) * tables.C(k, t_lo) - exp_alpha_l * (
-            tables.C(abs(k - 1), t_lo) + tables.C(k + 1, t_lo)
-        )
-        visibility[index] = float(np.sum(measure * (cosine_hi - cosine_lo))) / total
-    return visibility
+    if distances.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    return _gn_weighted_spm_visibility_cached(
+        float(beta2_abs_s2_m),
+        float(alpha_npm_m),
+        float(bandwidth_hz),
+        float(span_length_m),
+        int(distances.size),
+        int(n_frequency),
+        int(n_quadrature),
+    ).copy()
 
 
 def _self_beating_visibility(
@@ -2060,10 +2148,10 @@ def _gn_weighted_xpm_visibility(
     rate = 4.0 * np.pi**2 * beta2_abs_s2_m * span_length_m
     abar = alpha_npm_m * span_length_m
     exp_abar = float(np.exp(-abar))
-    offset_nodes, offset_weights = np.polynomial.legendre.leggauss(n_offset)  # type: ignore[no-untyped-call]
+    offset_nodes, offset_weights = _leggauss_cached(n_offset)
     offsets = partner_offset_hz + half_band * offset_nodes
     offset_weights = half_band * offset_weights
-    mismatch_nodes, mismatch_weights = np.polynomial.legendre.leggauss(n_mismatch)  # type: ignore[no-untyped-call]
+    mismatch_nodes, mismatch_weights = _leggauss_cached(n_mismatch)
     numerator = 0.0
     denominator = 0.0
     for offset, offset_weight in zip(offsets, offset_weights, strict=True):
@@ -2248,7 +2336,7 @@ def _xci_edge_weight_matrix(
     y_lo = y1[rows, cols]
     y_hi = y2[rows, cols]
     c_mix = 4.0 * np.pi**2 * b_abs
-    nodes, weights = np.polynomial.legendre.leggauss(int(n_quad))  # type: ignore[no-untyped-call]
+    nodes, weights = _leggauss_cached(int(n_quad))
     y = 0.5 * (y_hi - y_lo)[:, None] * nodes[None, :] + 0.5 * (y_hi + y_lo)[:, None]
 
     ab = alpha_npm_m * float(length_m)
@@ -2258,7 +2346,7 @@ def _xci_edge_weight_matrix(
     max_s = float(
         np.max(np.abs(c_mix[:, None] * y * (0.5 * b_cut)[:, None] / alpha_npm_m))
     )
-    table = _LorentzianAntiderivative(alpha_npm_m, float(length_m), 1, max_s)
+    table = _lorentzian_table(alpha_npm_m, float(length_m), 1, max_s)
     s = c_mix[:, None] * y * (0.5 * b_cut)[:, None] / alpha_npm_m
     # Use the limit at small s, where arctan(s) and C_1(s) nearly cancel.
     small = np.abs(s) < 1.0e-4
@@ -2409,7 +2497,7 @@ def _xci_overlap_weight_matrix(
     y_lo = y1[rows, cols]
     y_hi = y2[rows, cols]
     c_mix = 4.0 * np.pi**2 * b_abs
-    nodes, weights = np.polynomial.legendre.leggauss(int(n_quad))  # type: ignore[no-untyped-call]
+    nodes, weights = _leggauss_cached(int(n_quad))
 
     ab = alpha_npm_m * float(length_m)
     exp_ab = float(np.exp(-ab))
@@ -2417,7 +2505,7 @@ def _xci_overlap_weight_matrix(
     # Tabulate the largest absolute s on both half-intervals; use the asymptotic tail outside.
     extreme_y = np.maximum(np.abs(y_lo), np.abs(y_hi))
     max_s = float(np.max(np.abs(c_mix * extreme_y * (0.5 * b_cut) / alpha_npm_m)))
-    table = _LorentzianAntiderivative(alpha_npm_m, float(length_m), 1, max_s)
+    table = _lorentzian_table(alpha_npm_m, float(length_m), 1, max_s)
 
     # The removable y=0 limit is W(0)*B_CUT.
     limit = (1.0 - exp_ab) ** 2 / alpha_npm_m**2 * b_cut
@@ -2615,13 +2703,13 @@ def _fwm_displaced_weight_terms(
     pair_ell = np.concatenate(ell_parts)
     pair_r = np.concatenate(r_parts)
 
-    nodes, weights = np.polynomial.legendre.leggauss(int(n_quad))  # type: ignore[no-untyped-call]
+    nodes, weights = _leggauss_cached(int(n_quad))
     # Tabulate the largest absolute s across the triplets; the tail handles larger values.
     max_offset = (
         float(np.max(np.abs(f_abs_hz[:, None] - f_abs_hz[None, :]))) + max_half_b
     )
     max_s = float(np.max(c_pair) * max_offset * max_half_b / alpha_npm_m) * 1.5
-    table = _LorentzianAntiderivative(alpha_npm_m, float(length_m), 1, max_s)
+    table = _lorentzian_table(alpha_npm_m, float(length_m), 1, max_s)
 
     def _antiderivative(t: NDArrayFloat) -> NDArrayFloat:
         """``F(t) = int_0^t W d(rho)`` with the small-``s`` Taylor branch."""

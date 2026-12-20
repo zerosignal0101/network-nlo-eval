@@ -26,10 +26,12 @@ Stimulated Raman Scattering", JLT, 2018.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 from scipy.integrate import solve_ivp
+from scipy.interpolate import CubicSpline
 
 from network_nlo_eval.models.base import ModelInfo, SpanFiberOutput, register_model
 from network_nlo_eval.models.dra_common import (
@@ -39,6 +41,7 @@ from network_nlo_eval.models.dra_common import (
     DRASpanKernelBase,
 )
 from network_nlo_eval.models.raman import C_LIGHT, H_PLANCK, K_BOLTZMANN, RamanGainModel
+from network_nlo_eval.models.raman_iteration import BackwardPumpIteration
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -318,6 +321,10 @@ class NumericalDRASpanSolver:
         self._z_profile = np.linspace(
             0.0, self.length_m, self.n_profile, dtype=np.float64
         )
+        self._rhs_total = np.empty(self._n_waves, dtype=np.float64)
+        self._rhs_drive = np.empty(self._n_waves, dtype=np.float64)
+        self._drive_uniform = bool(np.all(self._drive_scale == 1.0))
+        self._empty_bw = np.zeros(0, dtype=np.float64)
 
     @property
     def has_backward_pumps(self) -> bool:
@@ -396,11 +403,16 @@ class NumericalDRASpanSolver:
 
     def _forward_rhs(self, state: NDArrayFloat, backward: NDArrayFloat) -> NDArrayFloat:
         """Evaluate forward signal and pump power derivatives."""
-        total = np.empty(self._n_waves, dtype=np.float64)
+        total = self._rhs_total
         total[self._fwd_slots] = state
-        total[self._bw_slots] = backward
+        if self._bw_slots.size:
+            total[self._bw_slots] = backward
         # Use total source drive for coupling but apply receiver state only once.
-        drive = total * self._drive_scale
+        if self._drive_uniform:
+            drive = total
+        else:
+            np.multiply(total, self._drive_scale, out=self._rhs_drive)
+            drive = self._rhs_drive
         return cast(
             "NDArrayFloat",
             state * (self._coupling_fwd @ drive) - self._alpha_fwd * state,
@@ -412,10 +424,14 @@ class NumericalDRASpanSolver:
         forward_state: NDArrayFloat,
     ) -> NDArrayFloat:
         """Evaluate backward-pump derivatives using ``s = L - z``."""
-        total = np.empty(self._n_waves, dtype=np.float64)
+        total = self._rhs_total
         total[self._fwd_slots] = forward_state
         total[self._bw_slots] = state
-        drive = total * self._drive_scale
+        if self._drive_uniform:
+            drive = total
+        else:
+            np.multiply(total, self._drive_scale, out=self._rhs_drive)
+            drive = self._rhs_drive
         return cast(
             "NDArrayFloat", state * (self._coupling_bw @ drive) - self._alpha_bw * state
         )
@@ -425,11 +441,19 @@ class NumericalDRASpanSolver:
     ) -> _OdeSolution:
         """Integrate forward waves for a given backward-pump profile."""
         initial = self._initial_forward_state(signal_power_in_w)
+        if self._bw_slots.size == 0:
+            empty = self._empty_bw
 
-        def rhs(z_m: float, state: NDArrayFloat) -> NDArrayFloat:
-            return self._forward_rhs(
-                state, self._interpolate_backward(z_m, backward_profile)
-            )
+            def rhs(z_m: float, state: NDArrayFloat) -> NDArrayFloat:
+                del z_m
+                return self._forward_rhs(state, empty)
+        else:
+            # Smooth C^2 spline prevents high-order DOP853 step rejections at
+            # every profile knot (unlike piecewise-linear np.interp).
+            spline = CubicSpline(self._z_profile, backward_profile, axis=0)
+
+            def rhs(z_m: float, state: NDArrayFloat) -> NDArrayFloat:
+                return self._forward_rhs(state, spline(z_m))
 
         solution = solve_ivp(
             rhs,
@@ -558,6 +582,7 @@ class NumericalDRASpanSolver:
         backward_solution = None
         if self.has_backward_pumps:
             backward_profile = self._initial_backward_profile()
+            updater = BackwardPumpIteration("anderson")
             peak_pump = max(
                 float(np.max(self._pump_power_w, initial=0.0)), _POWER_FLOOR
             )
@@ -569,12 +594,10 @@ class NumericalDRASpanSolver:
                     backward_solution.sol(self.length_m - self._z_profile)
                 ).T
                 change = float(np.max(np.abs(updated - backward_profile))) / peak_pump
-                backward_profile = (
-                    _BW_RELAXATION * updated + (1.0 - _BW_RELAXATION) * backward_profile
-                )
                 if change < _BW_TOLERANCE:
                     converged = True
                     break
+                backward_profile = updater.update(backward_profile, updated)
             # Reintegrate forward with the final backward profile for self-consistency.
             forward_solution = self._solve_forward(power_in, backward_profile)
             backward_solution = self._solve_backward(forward_solution)
@@ -624,6 +647,17 @@ class NumericalDRASpanSolver:
         )
 
 
+@lru_cache(maxsize=64)
+def _leggauss_cached(nodes: int) -> tuple[NDArrayFloat, NDArrayFloat]:
+    """Return cached read-only Gauss-Legendre nodes and weights on ``[-1, 1]``."""
+    base_nodes, base_weights = np.polynomial.legendre.leggauss(int(nodes))  # type: ignore[no-untyped-call]
+    base_nodes = np.array(base_nodes, dtype=np.float64, copy=True)
+    base_weights = np.array(base_weights, dtype=np.float64, copy=True)
+    base_nodes.setflags(write=False)
+    base_weights.setflags(write=False)
+    return base_nodes, base_weights
+
+
 def _tan_nodes(
     lower: float,
     upper: float,
@@ -636,7 +670,7 @@ def _tan_nodes(
     scale = max(float(scale), 1.0)
     u_lower = float(np.arctan(lower / scale))
     u_upper = float(np.arctan(upper / scale))
-    base_nodes, base_weights = np.polynomial.legendre.leggauss(int(nodes))  # type: ignore[no-untyped-call]
+    base_nodes, base_weights = _leggauss_cached(int(nodes))
     u = 0.5 * (u_upper - u_lower) * base_nodes + 0.5 * (u_upper + u_lower)
     weights = 0.5 * (u_upper - u_lower) * base_weights
     values = scale * np.tan(u)
